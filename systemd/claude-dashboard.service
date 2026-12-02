@@ -1,0 +1,7 @@
+[Unit]
+Description=Rebuild the Claude usage dashboard
+
+[Service]
+Type=oneshot
+# Login shell so ~/.profile settings (CLAUDE_DASH_NTFY_TOPIC) apply
+ExecStart=/bin/bash -lc '%h/Projects/claude_dashboard/run_claude_code_dashboard.sh'

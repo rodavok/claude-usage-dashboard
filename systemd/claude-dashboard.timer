@@ -1,0 +1,10 @@
+[Unit]
+Description=Rebuild the Claude usage dashboard at the end of each day
+
+[Timer]
+OnCalendar=*-*-* 23:50:00
+# Run at next login if the computer was off or asleep at 23:50
+Persistent=true
+
+[Install]
+WantedBy=timers.target
