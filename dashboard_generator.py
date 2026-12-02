@@ -28,7 +28,7 @@ def load_json(path):
 def chat_records(data):
     """Flatten conversation_data.json into dashboard records."""
     for c in data.get('conversations', []):
-        yield {
+        rec = {
             'src': 'chat',
             'title': c.get('title') or 'Untitled conversation',
             'group': c.get('topic') or 'Uncategorized',
@@ -43,6 +43,16 @@ def chat_records(data):
             'tier': None,
             'model': None,
         }
+        # Present when the topics came from an Obsidian vault (--vault)
+        if c.get('uuid'):
+            rec['id'] = c['uuid']
+        if len(c.get('topics', [])) > 1:
+            rec['topics'] = c['topics']
+        if c.get('topic_src'):
+            rec['tsrc'] = c['topic_src']
+        if c.get('notes'):
+            rec['notes'] = c['notes']
+        yield rec
 
 
 def code_records(data):

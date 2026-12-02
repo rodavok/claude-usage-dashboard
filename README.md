@@ -1,6 +1,6 @@
 # Claude Dashboard
 
-Analyze your [Claude Code](https://claude.ai/code) usage with interactive dashboards showing topics, token consumption, and energy estimates.
+Analyze your claude.ai chats and [Claude Code](https://claude.ai/code) sessions in one interactive dashboard showing topics, token consumption, and energy estimates.
 
 ## Scripts Overview
 
@@ -10,16 +10,51 @@ Analyze your [Claude Code](https://claude.ai/code) usage with interactive dashbo
 | `import_export.py` | Unpack claude.ai export zips into flat JSON | `conversations-*.zip`, `projects-*.zip`, `light_metadata-*.zip` |
 | `claude_code_analyzer.py` | Analyze per-project usage with energy estimates | `~/.claude/projects/` |
 | `dashboard_generator.py` | Build the combined `dashboard.html` | JSON from both analyzers |
+| `vault_topics.py` | Use an Obsidian vault's topics as the chat topics (`--vault`) | `_meta/` in the vault |
+| `export_energy_widget.py` | Export the energy section as a widget | `conversation_data.json` |
+| `run_claude_code_dashboard.sh` | Nightly update: both analyzers, dashboard, energy widget | - |
+| `fetch_export.sh` | Download a new claude.ai export from its manifest | `manifest-*.json` in this folder |
+| `remind_export.sh` | Monthly reminder to request an export | - |
 
 ## Installation
 
 ```bash
-git clone https://github.com/yourusername/claude_dashboard.git
-cd claude_dashboard
+git clone https://github.com/rodavok/claude-usage-dashboard.git
+cd claude-usage-dashboard
 
 # Optional dependencies (for better topic classification)
 pip install -r requirements.txt
 ```
+
+## Keeping it up to date
+
+Two systemd user timers (in `systemd/`) keep the dashboard current:
+
+| Timer | When | What |
+|-------|------|------|
+| `claude-dashboard.timer` | Every day at 23:50 | Runs `run_claude_code_dashboard.sh`: re-reads Claude Code usage, re-analyzes the newest claude.ai export here, rebuilds `dashboard.html`, exports the energy widget |
+| `claude-export-reminder.timer` | 1st of each month, 10:00 | Reminds you to request a claude.ai export |
+
+Both are `Persistent`, so a run missed while the computer was off happens at the next login.
+Results arrive as desktop notifications, plus phone notifications through ntfy.sh if
+`CLAUDE_DASH_NTFY_TOPIC` is set in `~/.profile`. The log is `update.log`.
+
+Claude Code data refreshes on its own. claude.ai has no export API, so each month:
+
+1. Request an export on claude.ai (Settings -> Privacy -> Export data).
+2. Save the `manifest-*.json` from the email into this folder.
+3. Double-click **Fetch Claude export** on the desktop (or run `./fetch_export.sh`) within
+   24 hours. It opens the download links in your browser and moves the zips here. That
+   night's update includes the new export.
+
+Install the timers (once per computer):
+
+```bash
+systemctl --user link "$PWD"/systemd/*.service
+systemctl --user enable --now "$PWD"/systemd/*.timer
+```
+
+The desktop shortcut is `~/Desktop/fetch-claude-export.desktop` (also in the app menu), which runs `fetch_export.sh` in a terminal.
 
 ## Conversation Dashboard
 
@@ -55,6 +90,9 @@ python3 import_export.py
 # (links expire 24h after the export is created; older zips go to previous_exports/)
 python3 import_export.py --fetch
 
+# Use the topics from an Obsidian knowledge-network vault (see below)
+python3 claude_conversation_dashboard.py --vault "~/Projects/Obsidian Knowledge Network" --visualize
+
 # Custom paths (--path takes an export directory or a conversations.json)
 python3 claude_conversation_dashboard.py \
   --path ~/Downloads/claude-export \
@@ -66,6 +104,25 @@ Topic clustering needs `scikit-learn` (`pip install -r requirements.txt`); witho
 the conversation dashboard exits with an error rather than falling back.
 
 **Output:** `conversation_data.json`, plus `dashboard.html` with `--visualize`
+
+### Topics from an Obsidian vault
+
+With `--vault <folder>` (or `CLAUDE_VAULT` set) the chat topics come from your knowledge-network
+vault instead of clustering. The folder is the vault or the folder containing `Claude Vault/`.
+The vault is only read, never written. The nightly script uses `$CLAUDE_VAULT`, or the
+`Obsidian Knowledge Network` folder next to this one, when it exists.
+
+- Chats the vault has processed (`_meta/ledger.json`, keyed by chat uuid) get the vault's own
+  topics, named from `_meta/Topics list.md`. The first topic is the primary one that the
+  charts group by; any others show as links between topics on the map.
+- The rest are inferred: TF-IDF + logistic regression trained on the vault-labelled chats,
+  using each chat's title and your own messages (not the raw JSON). A chat the model is not
+  confident about goes to **Other** rather than a forced fit. The run prints a held-out
+  accuracy check. At the default threshold it is about 80% right on the chats it keeps.
+- `conversation_data.json` records each chat's `uuid`, all `topics`, `topic_src`
+  (`vault` / `inferred` / `other`) and the vault `notes` it produced.
+
+Needs `scikit-learn` (use the project `venv`). Without `--vault`, topics are clustered as before.
 
 ## Claude Code Analyzer
 
@@ -112,14 +169,20 @@ scope the whole page:
 - **Measure**: conversations, tokens, cost, or energy, used by every chart
 - **Focus**: click a chat topic or code project to narrow the page to it
 
-Sections: totals with a chat/code split, activity over time (with a table view),
+The **Topic map** tab (next to Overview) draws topics and code projects as hubs, with each
+conversation as a spoke. Hub size follows the measure, lines join topics that share a chat, and
+spokes from chats the vault has not processed are fainter. Drag to pan, scroll to zoom, drag a hub
+to move it, click a hub to focus the whole dashboard on it, and click a chat spoke to open it on
+claude.ai. It respects the same source, range and measure controls.
+
+Overview sections: totals with a chat/code split, activity over time (with a table view),
 topic and project rankings, a daily activity calendar, a time-of-week heatmap, energy
 equivalents, and a searchable, sortable list of every conversation. It follows the
 system light/dark setting, and the Theme button overrides it.
 
-## Additional Insights Available
+## Ideas (not built)
 
-Based on typical conversations.json structure, here are other interesting views:
+Views that the conversation data could support but the dashboard doesn't show yet:
 
 ### Conversation Patterns
 - **Peak usage hours** - What time of day you use Claude most
@@ -193,21 +256,24 @@ Optional (install via `pip install -r requirements.txt`):
 
 ## Troubleshooting
 
-**File not found error**:
+**File not found error**: the claude.ai side needs an export in this folder (or `--path`), and the Claude Code side reads `~/.claude/projects/`:
 ```bash
-ls -la ~/.claude/conversations/
-# Check actual path and update --path flag
+ls conversations-*.zip conversations.json
+ls ~/.claude/projects/
 ```
+
+**Vault errors** (`No vault ledger at ...`): `--vault` must point at the vault or at the folder containing `Claude Vault/`, and `Claude Vault/_meta/ledger.json` must exist.
 
 **Import errors**:
 ```bash
-pip install anthropic  # If using --llm
+pip install -r requirements.txt   # scikit-learn is needed for --vault and --clusters
+pip install anthropic             # only for --llm
 ```
 
 **JSON parsing errors**:
 - Check the export zips unpack cleanly: `python3 import_export.py`
 - Script handles both dict and list formats
-- May need to update field names in `extract_date()` and `count_messages()`
+- If dates or message counts look wrong, check the field names in `extract_date()` and `count_messages()`
 
 ## Privacy Note
 

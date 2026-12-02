@@ -1,80 +1,67 @@
 #!/bin/bash
-# Automated Claude Code Dashboard Generator with ntfy notification
-# Run via cron: 0 8 * * * /path/to/run_claude_code_dashboard.sh
+# Nightly dashboard update: re-reads Claude Code usage, re-analyzes the latest
+# claude.ai export in this folder (if any), rebuilds dashboard.html, and
+# exports the energy widget data. Scheduled by systemd/claude-dashboard.timer.
+#
+# Optional: set CLAUDE_DASH_NTFY_TOPIC (e.g. in ~/.profile) to also get the
+# result as a phone notification via ntfy.sh. A desktop notification is always sent.
 
-set -e
-
-# Configuration - auto-detect project directory from script location
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-LOG_FILE="$PROJECT_DIR/cron.log"
+LOG_FILE="$PROJECT_DIR/update.log"
 
-# Environment variables (set in ~/.profile):
-#   CLAUDE_DASH_NTFY_TOPIC - your ntfy notification topic
+notify() {  # notify <title> <message> <priority> <tags>
+    notify-send -a "Claude dashboard" "$1" "$2" 2>/dev/null || true
+    if [ -n "$CLAUDE_DASH_NTFY_TOPIC" ]; then
+        curl -s -H "Title: $1" -H "Priority: $3" -H "Tags: $4" -d "$2" \
+            "https://ntfy.sh/$CLAUDE_DASH_NTFY_TOPIC" > /dev/null || true
+    fi
+}
 
-# Validate required variables
-if [ -z "$CLAUDE_DASH_NTFY_TOPIC" ]; then
-    echo "$(date): ERROR - CLAUDE_DASH_NTFY_TOPIC not set" >> "$LOG_FILE"
-    exit 1
-fi
+log() { echo "$(date): $*" >> "$LOG_FILE"; }
 
-# Activate venv if it exists
 if [ -f "$PROJECT_DIR/venv/bin/activate" ]; then
     source "$PROJECT_DIR/venv/bin/activate"
 fi
+cd "$PROJECT_DIR" || exit 1
 
-cd "$PROJECT_DIR"
+log "Starting dashboard update..."
 
-echo "$(date): Starting dashboard generation..." >> "$LOG_FILE"
-
-# Run the analyzer with visualization
-if python3 claude_code_analyzer.py --visualize >> "$LOG_FILE" 2>&1; then
-    echo "$(date): Dashboard generated successfully" >> "$LOG_FILE"
-
-    # Export energy data for frozenwhispers widget
-    python3 export_energy_widget.py >> "$LOG_FILE" 2>&1
-    echo "$(date): Energy widget data exported" >> "$LOG_FILE"
-
-    # Rebuild the conversation dashboard from any claude.ai export zips in this
-    # folder. The zips must be downloaded from the export manifest by hand (the
-    # links sit behind a Cloudflare challenge), so this just picks up whatever
-    # is present - it re-assembles only when the zips are newer than the merged
-    # conversations.json. Failure here must not fail the run.
-    if ls conversations-*.zip conversation_data.json conversations.json >/dev/null 2>&1; then
-        if python3 claude_conversation_dashboard.py --clusters 10 --visualize >> "$LOG_FILE" 2>&1; then
-            echo "$(date): Conversation dashboard generated" >> "$LOG_FILE"
-
-            curl -s \
-                -H "Title: Conversation Dashboard Updated" \
-                -H "Priority: default" \
-                -H "Tags: speech_balloon" \
-                -d "Conversation dashboard generated successfully." \
-                "https://ntfy.sh/$CLAUDE_DASH_NTFY_TOPIC" > /dev/null
-
-            echo "$(date): Conversation notification sent" >> "$LOG_FILE"
-        else
-            echo "$(date): WARNING - conversation dashboard generation failed" >> "$LOG_FILE"
-        fi
-    else
-        echo "$(date): No claude.ai export data found, skipping conversation dashboard" >> "$LOG_FILE"
-    fi
-
-    # Send notification via ntfy
-    curl -s \
-        -H "Title: Claude Code Dashboard Updated" \
-        -H "Priority: default" \
-        -H "Tags: chart_with_upwards_trend" \
-        -d "Dashboard generated successfully." \
-        "https://ntfy.sh/$CLAUDE_DASH_NTFY_TOPIC" > /dev/null
-
-    echo "$(date): Notification sent" >> "$LOG_FILE"
-else
-    echo "$(date): Dashboard generation failed" >> "$LOG_FILE"
-
-    # Send failure notification
-    curl -s \
-        -H "Title: Dashboard Generation Failed" \
-        -H "Priority: high" \
-        -H "Tags: warning" \
-        -d "Check logs at $LOG_FILE" \
-        "https://ntfy.sh/$CLAUDE_DASH_NTFY_TOPIC" > /dev/null
+if ! python3 claude_code_analyzer.py >> "$LOG_FILE" 2>&1; then
+    log "Claude Code analysis failed"
+    notify "Dashboard update failed" "Claude Code analysis failed. Check $LOG_FILE" high warning
+    exit 1
 fi
+
+# The claude.ai side only changes when a new export is fetched (fetch_export.sh);
+# the analyzer re-assembles the zips here only when they're newer than conversations.json.
+# Failure here must not stop the Claude Code side from updating.
+# Chat topics come from the Obsidian vault when one is found ($CLAUDE_VAULT, or the
+# "Obsidian Knowledge Network" folder next to this one); otherwise they are clustered.
+VAULT="${CLAUDE_VAULT:-$PROJECT_DIR/../Obsidian Knowledge Network}"
+if [ -f "$VAULT/Claude Vault/_meta/ledger.json" ] || [ -f "$VAULT/_meta/ledger.json" ]; then
+    topic_args=(--vault "$VAULT")
+else
+    topic_args=(--clusters 10)
+fi
+
+chat_note="no claude.ai export found"
+if ls conversations-*.zip conversations.json >/dev/null 2>&1; then
+    if python3 claude_conversation_dashboard.py "${topic_args[@]}" >> "$LOG_FILE" 2>&1; then
+        chat_note="claude.ai export from $(date -r conversations.json +%b\ %-d)"
+    else
+        chat_note="claude.ai analysis FAILED, using previous data"
+        log "WARNING - conversation analysis failed"
+    fi
+fi
+
+if ! python3 dashboard_generator.py >> "$LOG_FILE" 2>&1; then
+    log "Dashboard generation failed"
+    notify "Dashboard update failed" "Building dashboard.html failed. Check $LOG_FILE" high warning
+    exit 1
+fi
+
+# Energy widget for frozenwhispers reads conversation_data.json, so run it after the chat analysis
+python3 export_energy_widget.py >> "$LOG_FILE" 2>&1 || log "WARNING - energy widget export failed"
+
+log "Dashboard updated ($chat_note)"
+notify "Claude dashboard updated" "Claude Code data is current; $chat_note." default chart_with_upwards_trend

@@ -67,15 +67,19 @@ DEFAULT_PUE = 1.4
 
 
 class ConversationAnalyzer:
-    def __init__(self, conversations_path):
+    def __init__(self, conversations_path, vault_path=None):
         self.conversations_path = self.resolve_path(conversations_path)
         self.conversations = self.load_conversations()
+        self.vault_path = vault_path
+        self.assignments = None  # per-conversation vault topic info, when --vault is used
+        self.assignment_of = {}  # id(conversation) -> its assignment
         self.topics = defaultdict(list)
         self.stats = {
             'by_topic': defaultdict(lambda: {
                 'count': 0, 
                 'messages': 0, 
                 'total_size': 0,
+                'total_chars': 0,
                 'dates': [],
                 'conversations': []
             }),
@@ -275,6 +279,51 @@ Conversation: {text}"""
     def calculate_size(self, conversation):
         """Calculate conversation size in bytes"""
         return len(json.dumps(conversation))
+
+    def count_content_chars(self, conversation):
+        """Count the characters the model read or wrote in a conversation.
+
+        Covers message text, thinking, tool calls and their results (web search
+        hits, fetched pages) and attachment text. Leaves out the export's
+        metadata and each message's 'text' field, which repeats its text blocks.
+        """
+        if not isinstance(conversation, dict):
+            return len(str(conversation))
+        messages = conversation.get('chat_messages')
+        if not isinstance(messages, list):
+            return len(self.extract_text(conversation))
+
+        def text_of(value):
+            return len(value) if isinstance(value, str) else 0
+
+        chars = 0
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            blocks = msg.get('content')
+            if not isinstance(blocks, list) or not blocks:
+                chars += text_of(msg.get('text'))
+            else:
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    kind = block.get('type')
+                    if kind == 'tool_use':
+                        chars += len(json.dumps(block.get('input') or {}))
+                    elif kind == 'tool_result':
+                        for item in block.get('content') or []:
+                            if isinstance(item, dict):
+                                chars += text_of(item.get('text'))
+                                if item.get('type') == 'knowledge':
+                                    chars += text_of(item.get('title')) + text_of(item.get('url'))
+                    else:
+                        # text, thinking, injected prompts
+                        chars += (text_of(block.get('text')) + text_of(block.get('thinking'))
+                                  + text_of(block.get('prompt')))
+            for attachment in msg.get('attachments') or []:
+                if isinstance(attachment, dict):
+                    chars += text_of(attachment.get('extracted_content'))
+        return chars
     
     def count_messages(self, conversation):
         """Count messages in conversation"""
@@ -302,7 +351,20 @@ Conversation: {text}"""
 
         # Pre-compute cluster labels if using clustering mode
         cluster_topics = None
-        if n_clusters is not None:
+        if self.vault_path:
+            import vault_topics
+            vault = vault_topics.load_vault(self.vault_path)
+            print(f"Using topics from vault: {vault['path']}")
+            self.assignments, report = vault_topics.assign_topics(self.conversations, vault)
+            self.vault_report = report
+            print(f"  {report['vault']} chats from the vault, {report['inferred']} inferred, "
+                  f"{report['other']} left as '{vault_topics.OTHER}'")
+            if 'cv_accuracy_confident' in report:
+                print(f"  held-out check on vault chats: {report['cv_accuracy_confident']:.0%} right "
+                      f"when confident ({report['cv_confident_share']:.0%} of chats), "
+                      f"{report['cv_accuracy_all']:.0%} overall")
+            cluster_topics = {i: str(a['topic']) for i, a in enumerate(self.assignments)}
+        elif n_clusters is not None:
             cluster_topics = self.classify_topics_clustering(n_clusters)
             if cluster_topics is None:
                 raise RuntimeError(
@@ -314,7 +376,9 @@ Conversation: {text}"""
                 print(f"Progress: {i}/{len(self.conversations)}", end='\r')
 
             # Classify topic
-            if use_llm:
+            if self.assignments is not None:
+                topic = cluster_topics[i]
+            elif use_llm:
                 topic = self.classify_topic_llm(conv)
             else:
                 topic = cluster_topics[i]
@@ -322,13 +386,17 @@ Conversation: {text}"""
             # Extract metrics
             date = self.extract_date(conv)
             size = self.calculate_size(conv)
+            chars = self.count_content_chars(conv)
             msg_count = self.count_messages(conv)
 
             # Update stats
             self.stats['by_topic'][topic]['count'] += 1
             self.stats['by_topic'][topic]['messages'] += msg_count
             self.stats['by_topic'][topic]['total_size'] += size
+            self.stats['by_topic'][topic]['total_chars'] += chars
             self.stats['by_topic'][topic]['conversations'].append(conv)
+            if self.assignments is not None:
+                self.assignment_of[id(conv)] = self.assignments[i]
 
             if date:
                 self.stats['by_topic'][topic]['dates'].append(date)
@@ -341,9 +409,9 @@ Conversation: {text}"""
         print(f"\nAnalysis complete!")
         return self.stats
     
-    def estimate_tokens(self, text_size):
+    def estimate_tokens(self, char_count):
         """Rough token estimation (1 token ≈ 4 characters)"""
-        return text_size // 4
+        return char_count // 4
 
     def estimate_cost(self, tokens, input_rate=3.0, output_rate=15.0):
         """Estimate cost in USD based on token count.
@@ -419,7 +487,7 @@ Conversation: {text}"""
         for topic, data in sorted_topics:
             pct = (data['count'] / self.stats['total_conversations'] * 100)
             avg_msgs = data['messages'] / data['count'] if data['count'] > 0 else 0
-            est_tokens = self.estimate_tokens(data['total_size'])
+            est_tokens = self.estimate_tokens(data['total_chars'])
             
             print(f"\n{topic}:")
             print(f"  Conversations: {data['count']} ({pct:.1f}%)")
@@ -486,7 +554,7 @@ Conversation: {text}"""
         """
         # Calculate totals for summary
         total_tokens = sum(
-            self.estimate_tokens(data['total_size'])
+            self.estimate_tokens(data['total_chars'])
             for data in self.stats['by_topic'].values()
         )
         total_cost = self.estimate_cost(total_tokens)
@@ -515,7 +583,7 @@ Conversation: {text}"""
 
         # Process topic data
         for topic, data in self.stats['by_topic'].items():
-            topic_tokens = self.estimate_tokens(data['total_size'])
+            topic_tokens = self.estimate_tokens(data['total_chars'])
             topic_energy = self.estimate_energy(topic_tokens, model=model_tier)
             output_data['by_topic'][topic] = {
                 'count': data['count'],
@@ -531,9 +599,16 @@ Conversation: {text}"""
             for conv in data['conversations']:
                 conv_date = self.extract_date(conv)
                 conv_size = self.calculate_size(conv)
-                conv_tokens = self.estimate_tokens(conv_size)
+                conv_tokens = self.estimate_tokens(self.count_content_chars(conv))
                 conv_energy = self.estimate_energy(conv_tokens, model=model_tier)
+                extra = {}
+                a = self.assignment_of.get(id(conv))
+                if a:
+                    extra = {'topics': [str(t) for t in a['topics']], 'topic_src': a['src']}
+                    if a['notes']:
+                        extra['notes'] = a['notes']
                 output_data['conversations'].append({
+                    'uuid': conv.get('uuid') if isinstance(conv, dict) else None,
                     'title': self.extract_title(conv),
                     'topic': topic,
                     'date': conv_date.strftime('%Y-%m-%d') if conv_date else None,
@@ -543,7 +618,8 @@ Conversation: {text}"""
                     'size': conv_size,
                     'estimated_tokens': conv_tokens,
                     'estimated_cost': self.estimate_cost(conv_tokens),
-                    'estimated_energy_wh': conv_energy['wh']
+                    'estimated_energy_wh': conv_energy['wh'],
+                    **extra
                 })
 
         # Sort conversations by date (most recent first)
@@ -580,6 +656,10 @@ def main():
                        help='Use Claude API for topic classification (requires anthropic package)')
     parser.add_argument('--clusters', type=int, default=15,
                        help='Use NLP clustering with N groups (requires scikit-learn). Overrides --llm.')
+    parser.add_argument('--vault', default=os.environ.get('CLAUDE_VAULT'),
+                       help='Obsidian knowledge-network vault (or its parent folder). Its topics '
+                            'become the chat topics; chats it has not processed get an inferred '
+                            'topic. Default: $CLAUDE_VAULT. Overrides --clusters and --llm.')
     parser.add_argument('--visualize', action='store_true',
                        help='Generate HTML dashboard')
     parser.add_argument('--model', choices=['haiku', 'sonnet', 'opus', 'default'], default='default',
@@ -588,7 +668,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        analyzer = ConversationAnalyzer(args.path)
+        analyzer = ConversationAnalyzer(args.path, vault_path=args.vault)
         analyzer.analyze(use_llm=args.llm, n_clusters=args.clusters)
         analyzer.generate_report()
 

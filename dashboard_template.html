@@ -68,6 +68,27 @@ body {
 button { font: inherit; color: inherit; }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 16px; }
 
+
+/* Topic map */
+.viewseg { margin-left: auto; }
+.map-wrap { position: relative; }
+.map-svg { width: 100%; height: min(78vh, 720px); min-height: 420px; display: block; cursor: grab;
+  background: var(--wash); border-radius: 10px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.map-svg.panning { cursor: grabbing; }
+.map-svg .edge { stroke: var(--axis); fill: none; opacity: .55; }
+.map-svg .edge.on { stroke: var(--ink-2); opacity: .9; }
+.map-svg .spoke { cursor: pointer; }
+.map-svg .spoke:hover { stroke: var(--ink); stroke-width: 1.2; }
+.map-svg .hub > circle:not(.spoke) { stroke: var(--surface); stroke-width: 2; cursor: pointer; }
+.map-svg .hub:hover > circle:not(.spoke) { stroke: var(--ink); }
+.map-svg .hub text { fill: var(--ink); font-weight: 620; pointer-events: none; text-anchor: middle;
+  paint-order: stroke; stroke: var(--wash); stroke-width: 3.5px; stroke-linejoin: round; }
+.map-svg .hub text.sub { font-weight: 400; fill: var(--ink-2); }
+.map-svg .dim { opacity: .14; }
+.map-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.map-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); margin-top: 10px; align-items: center; }
+.map-legend .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: -1px; }
+
 /* Header */
 header.top {
   display: flex; align-items: flex-end; justify-content: space-between; gap: 16px;
@@ -301,6 +322,10 @@ footer li { margin: 3px 0; }
       <h1>Claude usage</h1>
       <div class="sub" id="subtitle"></div>
     </div>
+    <div class="seg viewseg" id="viewSeg" role="tablist" aria-label="View">
+      <button type="button" data-v="overview" role="tab">Overview</button>
+      <button type="button" data-v="map" role="tab">Topic map</button>
+    </div>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="Color theme"></button>
   </header>
 
@@ -345,6 +370,16 @@ footer li { margin: 3px 0; }
 
   <section class="kpis" id="kpis" aria-label="Totals"></section>
 
+  <section class="card" id="mapView" hidden>
+    <div class="card-head">
+      <div><h2>Topic map</h2><div class="hint" id="mapHint"></div></div>
+      <div class="map-tools"><button class="icon-btn" id="mapReset" type="button">Reset view</button></div>
+    </div>
+    <div class="map-wrap" id="mapBox"></div>
+    <div class="map-legend" id="mapLegend"></div>
+  </section>
+
+  <div id="overviewView">
   <section class="card">
     <div class="card-head">
       <div>
@@ -420,6 +455,7 @@ footer li { margin: 3px 0; }
       <button class="icon-btn" id="moreRows" type="button">Show 50 more</button>
     </div>
   </section>
+  </div>
 
   <footer>
     <strong>How these numbers are made</strong>
@@ -502,6 +538,7 @@ const state = {
   limit: 50,
   showAll: { chat: false, code: false },
   timelineTable: false,
+  view: 'overview',
 };
 const STORE_KEY = 'claude-usage-dashboard';
 try {
@@ -509,6 +546,7 @@ try {
   if (saved) {
     if (saved.range) state.range = saved.range;
     if (saved.measure && MEASURES[saved.measure]) state.measure = saved.measure;
+    if (saved.view === 'map') state.view = 'map';
     if (saved.sources) {
       for (const s of ['chat', 'code']) state.sources[s] = HAS[s] && saved.sources[s] !== false;
       if (!state.sources.chat && !state.sources.code) state.sources = { chat: HAS.chat, code: HAS.code };
@@ -516,7 +554,7 @@ try {
   }
 } catch (e) { /* storage unavailable */ }
 function persist() {
-  try { localStorage.setItem(STORE_KEY, JSON.stringify({ range: state.range, measure: state.measure, sources: state.sources })); }
+  try { localStorage.setItem(STORE_KEY, JSON.stringify({ range: state.range, measure: state.measure, sources: state.sources, view: state.view })); }
   catch (e) { /* storage unavailable */ }
 }
 
@@ -1002,7 +1040,7 @@ function renderTable(rows) {
 // ---------- notes ----------
 function renderNotes() {
   const notes = [];
-  if (HAS.chat) notes.push(`Chat tokens are estimated from the size of each exported conversation (about 4 characters per token). The export also holds message metadata, so treat chat token, cost, and energy figures as an upper bound. Chat energy uses the ${DATA.meta.chat_tier} model tier throughout.`);
+  if (HAS.chat) notes.push(`Chat tokens are estimated at about 4 characters per token. The count covers everything Claude read or wrote: messages, thinking, tool calls, search results, fetched pages, and attachments. Like the Code figures, it counts each piece once and leaves out the earlier conversation that Claude re-reads on every turn. Chat energy uses the ${DATA.meta.chat_tier} model tier throughout.`);
   if (HAS.code) notes.push('Code tokens are the input and output counts Claude Code logged for each API call. Cache reads, which re-read existing context, are shown separately and left out of the totals. Days whose transcripts Claude Code already deleted are filled in from its stats cache as daily totals.');
   notes.push('Cost is what the tokens would cost at API list prices. It is not what a subscription charges.');
   notes.push('Energy is joules per token by model tier, times a data-center overhead (PUE) of 1.4. See ENERGY_ESTIMATES.md for sources and ranges.');
@@ -1071,6 +1109,220 @@ document.getElementById('themeBtn').addEventListener('click', () => {
 });
 applyTheme();
 
+
+// ---------- topic map (hubs = topics/projects, spokes = conversations) ----------
+const mapState = { layouts: new Map(), t: null, key: '' };
+const MAP_H = 680;
+const hubKey = (src, group) => src + '|' + group;
+
+function mapLayout(hubs, edges, key) {
+  const cached = mapState.layouts.get(key);
+  if (cached) { for (const h of hubs) { const c = cached.get(h.key); if (c) { h.x = c.x; h.y = c.y; } } if (hubs.every(h => cached.has(h.key))) return; }
+  const both = hubs.some(h => h.src === 'chat') && hubs.some(h => h.src === 'code');
+  const cx = h => both ? (h.src === 'chat' ? -1 : 1) * 380 : 0;
+  hubs.sort((a, b) => b.Rc - a.Rc);
+  hubs.forEach((h, i) => { const a = i * 2.39996, r = 70 * Math.sqrt(i + 0.5); h.x = cx(h) + Math.cos(a) * r; h.y = Math.sin(a) * r; });
+  const idx = new Map(hubs.map((h, i) => [h.key, i]));
+  for (let it = 0, N = 420; it < N; it++) {
+    const alpha = 1 - it / N;
+    for (const h of hubs) { h.vx = (cx(h) - h.x) * 0.012; h.vy = -h.y * 0.012; }
+    for (const e of edges) {
+      const a = hubs[idx.get(e.a)], b = hubs[idx.get(e.b)];
+      let dx = b.x - a.x, dy = b.y - a.y; const d = Math.hypot(dx, dy) || 1;
+      const want = a.Rc + b.Rc + 24, f = (d - want) * 0.012 * Math.min(1, Math.sqrt(e.w) / 4);
+      dx /= d; dy /= d; a.vx += dx * f; a.vy += dy * f; b.vx -= dx * f; b.vy -= dy * f;
+    }
+    for (let i = 0; i < hubs.length; i++) for (let j = i + 1; j < hubs.length; j++) {
+      const a = hubs[i], b = hubs[j];
+      let dx = b.x - a.x, dy = b.y - a.y; const d = Math.hypot(dx, dy) || 0.01, min = a.Rc + b.Rc + 14;
+      if (d < min) { const f = (min - d) / d * 0.5; a.vx -= dx * f; a.vy -= dy * f; b.vx += dx * f; b.vy += dy * f; }
+    }
+    for (const h of hubs) { h.x += h.vx * (0.4 + alpha) * 6; h.y += h.vy * (0.4 + alpha) * 6; }
+  }
+  mapState.layouts.set(key, new Map(hubs.map(h => [h.key, { x: h.x, y: h.y }])));
+}
+
+function renderMap(base) {
+  const box = document.getElementById('mapBox');
+  box.replaceChildren();
+  const m = MEASURES[state.measure];
+  const hubsByKey = new Map();
+  for (const r of base) {
+    const k = hubKey(r.src, r.group);
+    let h = hubsByKey.get(k);
+    if (!h) { h = { key: k, src: r.src, name: r.group, v: 0, n: 0, spokes: [] }; hubsByKey.set(k, h); }
+    h.v += m.get(r); h.n += r.n;
+    if (r.n > 0 && !r.bf) h.spokes.push(r);
+  }
+  const hubs = [...hubsByKey.values()].filter(h => h.v > 0 || h.spokes.length);
+  const hint = document.getElementById('mapHint');
+  if (!hubs.length) { box.appendChild(el('div', 'empty', 'Nothing in this range.')); hint.textContent = ''; return; }
+  const maxV = Math.max(...hubs.map(h => h.v)) || 1;
+  for (const h of hubs) {
+    h.R = 16 + 34 * Math.sqrt(h.v / maxV);
+    h.spokes.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    h.Rc = h.R + 8 + 3.4 * Math.sqrt(h.spokes.length);
+  }
+  // Cross-links between topics that share a chat (the vault tags some chats with 2-3 topics)
+  const em = new Map();
+  for (const r of base) {
+    if (!r.topics) continue;
+    const ks = r.topics.map(t => hubKey(r.src, t)).filter(k => hubsByKey.has(k));
+    for (let i = 0; i < ks.length; i++) for (let j = i + 1; j < ks.length; j++) {
+      const id = ks[i] < ks[j] ? ks[i] + '\n' + ks[j] : ks[j] + '\n' + ks[i];
+      em.set(id, (em.get(id) || 0) + 1);
+    }
+  }
+  const edges = [...em].map(([id, w]) => { const [a, b] = id.split('\n'); return { a, b, w }; });
+  const key = [state.sources.chat, state.sources.code, state.range, state.measure].join('|');
+  mapLayout(hubs, edges, key);
+  const hubOf = new Map(hubs.map(h => [h.key, h]));
+
+  const W = box.clientWidth || 900;
+  const svgEl = svg('svg', { class: 'map-svg', width: '100%', height: MAP_H, role: 'img',
+    'aria-label': 'Topic map: topics as hubs, conversations as spokes' });
+  const vp = svg('g', {}); svgEl.appendChild(vp);
+  const gEdges = svg('g', {}); vp.appendChild(gEdges);
+  const gHubs = svg('g', {}); vp.appendChild(gHubs);
+
+  const fkey = state.focus ? hubKey(state.focus.src, state.focus.group) : null;
+  const edgeEls = edges.map(e => {
+    const ln = svg('line', { class: 'edge' + (fkey && (e.a === fkey || e.b === fkey) ? ' on' : ''),
+      'stroke-width': 1 + Math.min(5, Math.sqrt(e.w) * 0.6), 'vector-effect': 'non-scaling-stroke' });
+    gEdges.appendChild(ln); return { ln, e };
+  });
+  const placeEdges = () => { for (const { ln, e } of edgeEls) {
+    const a = hubOf.get(e.a), b = hubOf.get(e.b);
+    ln.setAttribute('x1', a.x); ln.setAttribute('y1', a.y); ln.setAttribute('x2', b.x); ln.setAttribute('y2', b.y); } };
+  if (fkey) for (const { ln, e } of edgeEls) if (e.a !== fkey && e.b !== fkey) ln.classList.add('dim');
+
+  const labels = [];
+  for (const h of hubs) {
+    const g = svg('g', { class: 'hub' + (fkey && h.key !== fkey ? ' dim' : ''), 'data-hub': h.key });
+    h.g = g; h.pos = () => g.setAttribute('transform', `translate(${h.x},${h.y})`); h.pos();
+    const color = h.name === 'Other' ? 'var(--muted)' : `var(--${h.src})`;
+    h.spokes.forEach((r, k) => {
+      const a = k * 2.39996, rad = h.R + 8 + 3.4 * Math.sqrt(k);
+      g.appendChild(svg('circle', { class: 'spoke', 'data-r': RECORDS.indexOf(r), r: 2.3,
+        cx: (Math.cos(a) * rad).toFixed(1), cy: (Math.sin(a) * rad).toFixed(1),
+        fill: color, 'fill-opacity': r.tsrc === 'inferred' ? 0.4 : 0.9 }));
+    });
+    const c = svg('circle', { r: h.R, fill: color, 'fill-opacity': 0.92 }); g.appendChild(c);
+    const t = svg('text', { y: -h.Rc - 6 }); t.textContent = h.name; g.appendChild(t);
+    labels.push({ t, h });
+    gHubs.appendChild(g);
+  }
+  placeEdges();
+
+  const fit = () => {
+    const x0 = Math.min(...hubs.map(h => h.x - h.Rc)), x1 = Math.max(...hubs.map(h => h.x + h.Rc));
+    const y0 = Math.min(...hubs.map(h => h.y - h.Rc - 22)), y1 = Math.max(...hubs.map(h => h.y + h.Rc));
+    const k = Math.min(W / (x1 - x0 + 40), MAP_H / (y1 - y0 + 40), 2);
+    return { k, tx: W / 2 - k * (x0 + x1) / 2, ty: MAP_H / 2 - k * (y0 + y1) / 2 };
+  };
+  if (!mapState.t || mapState.key !== key) { mapState.t = fit(); mapState.key = key; }
+  const apply = () => {
+    const { k, tx, ty } = mapState.t;
+    vp.setAttribute('transform', `translate(${tx},${ty}) scale(${k})`);
+    const fs = Math.max(10, Math.min(14, 12 / Math.sqrt(k)));   // labels stay readable at any zoom
+    // Greedy label placement: biggest hubs first, skip any label that would overlap one already placed
+    const placed = [];
+    const order = [...labels].sort((a, b) => (b.h.key === fkey) - (a.h.key === fkey) || b.h.v - a.h.v);
+    for (const { t, h } of order) {
+      const w = h.name.length * fs * 0.6, hh = fs * 1.2;
+      const x = tx + k * h.x - w / 2, y = ty + k * (h.y - h.Rc - 6) - hh;
+      const hit = placed.some(q => x < q.x + q.w && x + w > q.x && y < q.y + q.h && y + hh > q.y);
+      t.style.display = hit ? 'none' : '';
+      t.style.fontSize = (fs / k).toFixed(2) + 'px';
+      if (!hit) placed.push({ x, y, w, h: hh });
+    }
+  };
+  apply();
+  document.getElementById('mapReset').onclick = () => { mapState.t = fit(); apply(); };
+
+  // pointer: pan background, drag hubs, wheel zoom, click to focus / open a chat
+  let drag = null;
+  const world = e => { const r = svgEl.getBoundingClientRect(), t = mapState.t;
+    return { x: (e.clientX - r.left - t.tx) / t.k, y: (e.clientY - r.top - t.ty) / t.k }; };
+  svgEl.addEventListener('pointerdown', e => {
+    const hg = e.target.closest('[data-hub]');
+    const onSpoke = e.target.classList.contains('spoke');
+    drag = { sx: e.clientX, sy: e.clientY, moved: false, spoke: onSpoke ? e.target : null,
+      hub: hg && !onSpoke ? hubOf.get(hg.dataset.hub) : null, t0: { ...mapState.t } };
+    if (drag.hub) { const w = world(e); drag.ox = drag.hub.x - w.x; drag.oy = drag.hub.y - w.y; }
+    svgEl.setPointerCapture(e.pointerId); hideTip();
+  });
+  svgEl.addEventListener('pointermove', e => {
+    if (!drag) {
+      const sp = e.target.classList.contains('spoke') ? e.target : null;
+      const hg = e.target.closest('[data-hub]');
+      if (sp) {
+        const r = RECORDS[Number(sp.dataset.r)];
+        const rows = [{ label: r.date ? fmtDay(r.date, true) : 'No date', value: m.fmt(m.get(r)) }];
+        if (r.src === 'chat') rows.push({ label: r.group + (r.topics ? ' + ' + (r.topics.length - 1) + ' more' : ''),
+          value: r.tsrc === 'inferred' ? 'inferred' : r.tsrc === 'vault' ? 'in vault' : '' });
+        if (r.notes) for (const n of r.notes.slice(0, 3)) rows.push({ label: '▸ ' + n, value: '' });
+        if (r.id) rows.push({ label: 'Click to open chat', value: '' });
+        showTip(e, r.title, rows);
+      } else if (hg) {
+        const h = hubOf.get(hg.dataset.hub);
+        showTip(e, h.name, [{ key: h.src, label: h.src === 'chat' ? 'Chat topic' : 'Code project', value: '' },
+          { label: m.label, value: m.fmt(h.v) }, { label: 'Conversations', value: fmtInt(h.n) }]);
+      } else hideTip();
+      return;
+    }
+    const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+    if (!drag.moved && Math.hypot(dx, dy) > 4) { drag.moved = true; if (!drag.hub && !drag.spoke) svgEl.classList.add('panning'); }
+    if (!drag.moved) return;
+    if (drag.hub) { const w = world(e); drag.hub.x = w.x + drag.ox; drag.hub.y = w.y + drag.oy; drag.hub.pos(); placeEdges(); apply(); }
+    else { mapState.t = { k: drag.t0.k, tx: drag.t0.tx + dx, ty: drag.t0.ty + dy }; apply(); }
+  });
+  const end = e => {
+    if (!drag) return;
+    const d = drag; drag = null; svgEl.classList.remove('panning');
+    if (d.hub && d.moved) { // remember where it was dropped
+      mapState.layouts.set(key, new Map(hubs.map(h => [h.key, { x: h.x, y: h.y }])));
+    }
+    if (d.moved) return;
+    if (d.spoke) { const r = RECORDS[Number(d.spoke.dataset.r)]; if (r.id) window.open('https://claude.ai/chat/' + r.id, '_blank', 'noopener'); return; }
+    if (d.hub) { const on = state.focus && hubKey(state.focus.src, state.focus.group) === d.hub.key;
+      state.focus = on ? null : { src: d.hub.src, group: d.hub.name }; render(); return; }
+    if (state.focus) { state.focus = null; render(); }
+  };
+  svgEl.addEventListener('pointerup', end);
+  svgEl.addEventListener('pointercancel', () => { drag = null; svgEl.classList.remove('panning'); });
+  svgEl.addEventListener('pointerleave', hideTip);
+  svgEl.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = svgEl.getBoundingClientRect(), t = mapState.t;
+    const k = Math.max(0.15, Math.min(8, t.k * Math.exp(-e.deltaY * 0.0015)));
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    mapState.t = { k, tx: mx - (mx - t.tx) * k / t.k, ty: my - (my - t.ty) * k / t.k };
+    apply();
+  }, { passive: false });
+  box.appendChild(svgEl);
+
+  const nSp = sum(hubs, h => h.spokes.length);
+  hint.textContent = (state.focus ? `Focused on ${state.focus.group}. Click it again or the background to clear. ` : '') +
+    `${fmtInt(hubs.length)} hubs, ${fmtInt(nSp)} conversations. Hub size follows the measure. Drag to pan, scroll to zoom, drag a hub to move it, click a hub to focus the dashboard on it.`;
+  const lg = document.getElementById('mapLegend'); lg.replaceChildren();
+  const add = (color, op, text) => { const s = el('span'); const d = el('span', 'dot'); d.style.background = color; d.style.opacity = op; s.append(d, text); lg.appendChild(s); };
+  if (state.sources.chat) { add('var(--chat)', 1, 'Chat topic (spoke: chat in your vault)'); if (hubs.some(h => h.spokes.some(r => r.tsrc === 'inferred'))) add('var(--chat)', 0.4, 'Chat topic inferred from your vault topics'); }
+  if (state.sources.code) add('var(--code)', 1, 'Code project');
+  if (edges.length) lg.appendChild(el('span', null, 'Lines join topics that share a chat'));
+}
+
+function renderView() {
+  const map = state.view === 'map';
+  document.getElementById('mapView').hidden = !map;
+  document.getElementById('overviewView').hidden = map;
+  for (const b of document.querySelectorAll('#viewSeg button')) b.setAttribute('aria-selected', String(b.dataset.v === state.view)), b.setAttribute('aria-pressed', String(b.dataset.v === state.view));
+}
+document.getElementById('viewSeg').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  state.view = b.dataset.v; persist(); render();
+});
+
 // ---------- render ----------
 function scope() {
   const b = rangeBounds();
@@ -1081,7 +1333,9 @@ function scope() {
 function render() {
   syncControls();
   const { b, base, rows } = scope();
+  renderView();
   renderKpis(rows, b);
+  if (state.view === 'map') { renderMap(base); return; }
   renderTimeline(rows, b);
   renderRank('chat', base);
   renderRank('code', base);
@@ -1102,7 +1356,7 @@ if (!RECORDS.length) {
   let rt;
   new ResizeObserver(() => {
     clearTimeout(rt);
-    rt = setTimeout(() => { const { b, rows } = scope(); renderTimeline(rows, b); }, 120);
+    rt = setTimeout(() => { if (state.view !== 'overview') return; const { b, rows } = scope(); renderTimeline(rows, b); }, 120);
   }).observe(document.getElementById('timeline').parentElement);
 }
 </script>
