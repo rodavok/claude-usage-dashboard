@@ -3,6 +3,10 @@
 # folder. The links open in your browser (they need your login and pass a
 # Cloudflare check); the zips are then moved here and unpacked. The nightly
 # update picks them up. Run from the "Fetch Claude export" desktop shortcut.
+#
+# If a vault-update.service is installed (the Obsidian vault's update job), it is
+# started right away; it waits for export-ready.json, which import_export.py
+# writes once every zip has arrived. Set VAULT_UPDATE_UNIT to use another name.
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$PROJECT_DIR" || exit 1
@@ -26,7 +30,15 @@ else
     fi
     if python3 import_export.py --fetch; then
         echo
-        echo "Done. The dashboard will include this export after tonight's update."
+        unit="${VAULT_UPDATE_UNIT:-vault-update.service}"
+        if systemctl --user cat "$unit" >/dev/null 2>&1 \
+                && systemctl --user start --no-block "$unit"; then
+            echo "Done. The vault update has started in the background: it checks the export,"
+            echo "extracts new chats during its batch hours, then refreshes the dashboard."
+            echo "You'll get a notification at each step. You can close this window."
+        else
+            echo "Done. The dashboard will include this export after tonight's update."
+        fi
     else
         echo
         echo "Fetching failed (see above)."

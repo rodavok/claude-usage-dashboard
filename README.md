@@ -47,6 +47,12 @@ Claude Code data refreshes on its own. claude.ai has no export API, so each mont
    24 hours. It opens the download links in your browser and moves the zips here. That
    night's update includes the new export.
 
+Once every zip is here, the fetch writes `export-ready.json` (each zip's size and SHA-256), so
+anything processing the export can tell a complete download from a partial one. If the
+Obsidian vault's `vault-update.service` is installed, `fetch_export.sh` also starts it: it
+extracts the new chats into the vault, then starts `claude-dashboard.service` itself, so the
+dashboard is current without waiting for 23:50.
+
 Install the timers (once per computer):
 
 ```bash
@@ -89,6 +95,9 @@ python3 import_export.py
 # Download the zips from the newest manifest-*.json via your browser, then unpack
 # (links expire 24h after the export is created; older zips go to previous_exports/)
 python3 import_export.py --fetch
+
+# Download only, into another folder (for example one synced to the machine that processes it)
+python3 import_export.py --fetch --fetch-only --zip-dir ~/Sync/claude-export
 
 # Use the topics from an Obsidian knowledge-network vault (see below)
 python3 claude_conversation_dashboard.py --vault "~/Projects/Obsidian Knowledge Network" --visualize
