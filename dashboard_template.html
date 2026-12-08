@@ -219,6 +219,28 @@ header.top .sub { color: var(--ink-2); font-size: 13px; margin-top: 2px; }
 .rank .fill { height: 100%; border-radius: 0 3px 3px 0; min-width: 2px; }
 .rank[data-src="chat"] .fill { background: var(--chat); }
 .rank[data-src="code"] .fill { background: var(--code); }
+/* Vault tab */
+.vcov { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px 24px; margin-top: 14px; }
+#vaultView .stat .label { color: var(--ink-2); font-size: 12.5px; }
+#vaultView .stat .value { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+#vaultView .stat .foot { color: var(--muted); font-size: 12px; }
+#vaultNotes .stat { margin-bottom: 12px; }
+.vbar { display: flex; gap: 2px; height: 10px; }
+.vbar span { display: block; height: 100%; min-width: 2px; }
+.vbar span:first-child { border-radius: 4px 0 0 4px; }
+.vbar span:last-child { border-radius: 0 4px 4px 0; }
+.vbar span:only-child { border-radius: 4px; }
+.vbar .in { background: var(--chat); }
+.vbar .out { background: var(--grid); }
+.vlist { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+.vlist h3 { margin: 6px 0 0; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.vlist .row1 { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+.vlist .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vlist .val { color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vlist .track { height: 5px; margin-top: 3px; }
+.vlist .fill { height: 100%; border-radius: 0 3px 3px 0; min-width: 2px; background: var(--chat); }
+#vaultCost tr.total td { font-weight: 600; border-top: 1px solid var(--border); }
+.vfoot { color: var(--muted); font-size: 12px; margin-top: 8px; }
 .more-btn {
   margin-top: 6px; border: 0; background: transparent; color: var(--ink-2); cursor: pointer;
   padding: 4px 8px; border-radius: 6px; font-size: 12.5px;
@@ -325,6 +347,7 @@ footer li { margin: 3px 0; }
     <div class="seg viewseg" id="viewSeg" role="tablist" aria-label="View">
       <button type="button" data-v="overview" role="tab">Overview</button>
       <button type="button" data-v="map" role="tab">Topic map</button>
+      <button type="button" data-v="vault" role="tab" id="vaultTab" hidden>Vault</button>
     </div>
     <button class="icon-btn" id="themeBtn" type="button" aria-label="Color theme"></button>
   </header>
@@ -378,6 +401,23 @@ footer li { margin: 3px 0; }
     <div class="map-wrap" id="mapBox"></div>
     <div class="map-legend" id="mapLegend"></div>
   </section>
+
+  <div id="vaultView" hidden>
+    <section class="card">
+      <div class="card-head"><h2>Vault coverage</h2><span class="hint" id="vaultCovHint"></span></div>
+      <div id="vaultCov"></div>
+    </section>
+    <section class="grid two">
+      <div class="card">
+        <div class="card-head"><h2>Notes in the vault</h2><span class="hint">Whole vault; the range and topic focus don’t apply</span></div>
+        <div id="vaultNotes"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Chat cost per note</h2><span class="hint" id="vaultCostHint"></span></div>
+        <div class="table-scroll"><table id="vaultCost"></table></div>
+      </div>
+    </section>
+  </div>
 
   <div id="overviewView">
   <section class="card">
@@ -547,6 +587,7 @@ try {
     if (saved.range) state.range = saved.range;
     if (saved.measure && MEASURES[saved.measure]) state.measure = saved.measure;
     if (saved.view === 'map') state.view = 'map';
+    if (saved.view === 'vault' && DATA.meta.vault) state.view = 'vault';
     if (saved.sources) {
       for (const s of ['chat', 'code']) state.sources[s] = HAS[s] && saved.sources[s] !== false;
       if (!state.sources.chat && !state.sources.code) state.sources = { chat: HAS.chat, code: HAS.code };
@@ -1312,10 +1353,118 @@ function renderMap(base) {
   if (edges.length) lg.appendChild(el('span', null, 'Lines join topics that share a chat'));
 }
 
+// ---------- vault tab ----------
+// Chat records carry the vault's view of them (from its ledger): vin = in the
+// ledger, nc = notes it fed, ns = its share of those notes (a note fed by several
+// chats is split evenly), vh = something in it was hidden. Claude Code sessions
+// have no ledger link here, so notes fed by sessions are not counted in the cost.
+function vaultList(title, obj, limit) {
+  const box = el('div', 'vlist');
+  box.appendChild(el('h3', null, title));
+  const list = Object.entries(obj || {}).sort((a, b) => b[1] - a[1]);
+  const max = list.length ? list[0][1] : 0;
+  for (const [name, v] of list.slice(0, limit || list.length)) {
+    const r1 = el('div', 'row1');
+    const nm = el('span', 'name', name); nm.title = name;
+    r1.append(nm, el('span', 'val', fmtInt(v)));
+    const track = el('div', 'track'), fill = el('div', 'fill');
+    fill.style.width = (max ? v / max * 100 : 0) + '%';
+    track.appendChild(fill);
+    box.append(r1, track);
+  }
+  if (limit && list.length > limit) box.appendChild(el('div', 'vfoot', `+ ${list.length - limit} smaller topics`));
+  return box;
+}
+function vaultStat(label, value, foot) {
+  const s = el('div', 'stat');
+  s.append(el('div', 'label', label), el('div', 'value', value));
+  if (foot) s.appendChild(el('div', 'foot', foot));
+  return s;
+}
+function renderVault(rows) {
+  const V = DATA.meta.vault;
+  const chats = rows.filter(r => r.src === 'chat' && r.vin !== undefined);
+  const inV = chats.filter(r => r.vin);
+  const hidden = chats.filter(r => r.vh).length;
+  const noNotes = inV.filter(r => !r.nc).length;
+  const either = inV.filter(r => r.vh || !r.nc).length;
+  const pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '–';
+
+  // Coverage
+  const cov = document.getElementById('vaultCov'); cov.replaceChildren();
+  document.getElementById('vaultCovHint').textContent = state.focus ? 'for the focused topic, in the selected range' : 'in the selected range';
+  if (!chats.length) {
+    cov.appendChild(el('div', 'empty', state.sources.chat ? 'No chats in this range.' : 'Turn the chat source on to see vault coverage.'));
+  } else {
+    const bar = el('div', 'vbar'); bar.setAttribute('aria-hidden', 'true');
+    const a = el('span', 'in'), o = el('span', 'out');
+    a.style.flexGrow = inV.length; o.style.flexGrow = chats.length - inV.length;
+    if (inV.length) bar.appendChild(a);
+    if (chats.length > inV.length) bar.appendChild(o);
+    const lead = el('div', 'foot', `${fmtInt(inV.length)} of ${fmtInt(chats.length)} chats (${pct(inV.length, chats.length)}) are in the vault`);
+    lead.style.margin = '0 0 8px'; lead.style.color = 'var(--ink-2)';
+    const grid = el('div', 'vcov');
+    const src = k => chats.filter(r => r.tsrc === k).length;
+    grid.append(
+      vaultStat('In the vault', fmtInt(inV.length), `${fmtInt(inV.length - noNotes)} produced notes`),
+      vaultStat('Not in the vault', fmtInt(chats.length - inV.length), 'reasons are vault-wide, below'),
+      vaultStat('Hidden or question-only', fmtInt(either), `${fmtInt(hidden)} with hidden content, ${fmtInt(noNotes)} without notes`),
+      vaultStat('Topic source', `${fmtInt(src('vault'))} vault`, `${fmtInt(src('inferred'))} inferred · ${fmtInt(src('other'))} Other`));
+    cov.append(lead, bar, grid);
+  }
+  const sk = V.skipped || {};
+  const skipTotal = Object.values(sk).reduce((t, x) => t + x, 0);
+  const waiting = V.kept != null ? Math.max(0, V.kept - V.processed) : null;
+  cov.appendChild(el('div', 'vfoot',
+    `Whole vault at the last export: ${fmtInt(V.processed)} chats processed` +
+    (waiting != null ? `, ${fmtInt(waiting)} waiting` : '') +
+    (skipTotal ? `; ${fmtInt(skipTotal)} left out by design (${Object.entries(sk).map(([k, n]) => fmtInt(n) + ' ' + k).join(', ')})` : '') + '.'));
+
+  // Notes (whole vault)
+  const nb = document.getElementById('vaultNotes'); nb.replaceChildren();
+  const n = V.notes || {};
+  nb.append(
+    vaultStat('Notes', fmtInt(n.total || 0), 'including those from Claude Code sessions'),
+    vaultList('By type', n.by_type),
+    vaultList('By status', n.by_status),
+    vaultList('By topic', n.by_topic, 10));
+
+  // Chat cost per note, by chat topic
+  const byTopic = new Map();
+  for (const r of inV) {
+    const g = byTopic.get(r.group) || { chats: 0, notes: 0, cost: 0 };
+    g.chats++; g.notes += r.ns || 0; g.cost += r.cost || 0;
+    byTopic.set(r.group, g);
+  }
+  const tbl = document.getElementById('vaultCost');
+  const hint = document.getElementById('vaultCostHint');
+  hint.textContent = 'chats at API list prices';
+  hint.title = 'Chat cost is the estimated cost of the original conversations, not of the vault’s extraction. A note fed by several chats is split evenly between them. Notes from Claude Code sessions are not counted here.';
+  const head = el('tr');
+  for (const [t, c] of [['Topic', ''], ['Chats', 'num'], ['Notes', 'num'], ['Chat cost', 'num'], ['Per note', 'num']]) head.appendChild(el('th', c, t));
+  const thead = el('thead'); thead.appendChild(head);
+  const tb = el('tbody');
+  const line = (name, g, cls) => {
+    const tr = el('tr', cls);
+    tr.append(el('td', null, name), el('td', 'num', fmtInt(g.chats)), el('td', 'num', fmtInt(g.notes)),
+      el('td', 'num', fmtCost(g.cost)), el('td', 'num', g.notes >= 1 ? fmtCost(g.cost / g.notes) : '–'));
+    return tr;
+  };
+  const tot = { chats: 0, notes: 0, cost: 0 };
+  for (const [name, g] of [...byTopic].sort((a, b) => b[1].cost - a[1].cost)) {
+    tb.appendChild(line(name, g));
+    tot.chats += g.chats; tot.notes += g.notes; tot.cost += g.cost;
+  }
+  if (byTopic.size) tb.appendChild(line('All', tot, 'total'));
+  tbl.replaceChildren(thead, tb);
+}
+
 function renderView() {
-  const map = state.view === 'map';
+  const map = state.view === 'map', vault = state.view === 'vault';
+  document.getElementById('vaultTab').hidden = !DATA.meta.vault;
   document.getElementById('mapView').hidden = !map;
-  document.getElementById('overviewView').hidden = map;
+  document.getElementById('vaultView').hidden = !vault;
+  document.getElementById('overviewView').hidden = map || vault;
   for (const b of document.querySelectorAll('#viewSeg button')) b.setAttribute('aria-selected', String(b.dataset.v === state.view)), b.setAttribute('aria-pressed', String(b.dataset.v === state.view));
 }
 document.getElementById('viewSeg').addEventListener('click', e => {
@@ -1336,6 +1485,7 @@ function render() {
   renderView();
   renderKpis(rows, b);
   if (state.view === 'map') { renderMap(base); return; }
+  if (state.view === 'vault') { renderVault(rows); return; }
   renderTimeline(rows, b);
   renderRank('chat', base);
   renderRank('code', base);

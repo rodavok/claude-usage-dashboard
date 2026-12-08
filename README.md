@@ -9,7 +9,7 @@ Analyze your claude.ai chats and [Claude Code](https://claude.ai/code) sessions 
 | `claude_conversation_dashboard.py` | Analyze conversations by topic | claude.ai export zips in this folder |
 | `import_export.py` | Unpack claude.ai export zips into flat JSON | `conversations-*.zip`, `projects-*.zip`, `light_metadata-*.zip` |
 | `claude_code_analyzer.py` | Analyze per-project usage with energy estimates | `~/.claude/projects/` |
-| `dashboard_generator.py` | Build the combined `dashboard.html` | JSON from both analyzers |
+| `dashboard_generator.py` | Build the combined `dashboard.html` (`--vault` adds the Vault tab) | JSON from both analyzers, vault `_meta/` |
 | `vault_topics.py` | Use an Obsidian vault's topics as the chat topics (`--vault`) | `_meta/` in the vault |
 | `export_energy_widget.py` | Export the energy section as a widget | `conversation_data.json` |
 | `run_claude_code_dashboard.sh` | Nightly update: both analyzers, dashboard, energy widget | - |
@@ -132,6 +132,27 @@ The vault is only read, never written. The nightly script uses `$CLAUDE_VAULT`, 
   (`vault` / `inferred` / `other`) and the vault `notes` it produced.
 
 Needs `scikit-learn` (use the project `venv`). Without `--vault`, topics are clustered as before.
+
+### Vault tab
+
+`dashboard_generator.py --vault <folder>` (or `CLAUDE_VAULT`; the nightly script passes it when a
+vault is found) reads `_meta/ledger.json` and `_meta/stats.json` again and adds a **Vault** tab. Without
+a vault, or if the folder has no ledger, it prints a warning and builds the dashboard without the tab.
+The vault is only read.
+
+- **Coverage** (follows the range and topic focus): chats in the vault by ledger membership, how many
+  are hidden or yielded no notes, and where topics came from. The reasons chats are *not* in the vault
+  (before the cutoff, no reply, trivial) and how many are still waiting come from `stats.json`, so
+  they cover the whole last export.
+- **Notes in the vault**: totals by type, status and topic, from `stats.json`. Whole vault; the range doesn't apply.
+- **Chat cost per note**: for each chat topic, the estimated cost of the chats the vault processed divided
+  by the notes they fed. A note fed by several chats (or sessions) is split evenly between them. This is the
+  cost of the original conversations, not of extraction (that is in the vault's run log). Notes fed by
+  Claude Code sessions aren't attributed, because Code records here carry no ledger id.
+
+Ledger fields it uses (full table in the vault tools' README): `topics`, `notes`, `hidden`, and `harness`
+(entries that have it are sessions and are left out of chat coverage). `class`, `updated` and
+`changed_upstream` aren't shown.
 
 ## Claude Code Analyzer
 

@@ -40,8 +40,10 @@ fi
 VAULT="${CLAUDE_VAULT:-$PROJECT_DIR/../Obsidian Knowledge Network}"
 if [ -f "$VAULT/Claude Vault/_meta/ledger.json" ] || [ -f "$VAULT/_meta/ledger.json" ]; then
     topic_args=(--vault "$VAULT")
+    gen_args=(--vault "$VAULT")   # the Vault tab (coverage, notes, cost per note)
 else
     topic_args=(--clusters 10)
+    gen_args=()
 fi
 
 chat_note="no claude.ai export found"
@@ -54,7 +56,7 @@ if ls conversations-*.zip conversations.json >/dev/null 2>&1; then
     fi
 fi
 
-if ! python3 dashboard_generator.py >> "$LOG_FILE" 2>&1; then
+if ! python3 dashboard_generator.py "${gen_args[@]}" >> "$LOG_FILE" 2>&1; then
     log "Dashboard generation failed"
     notify "Dashboard update failed" "Building dashboard.html failed. Check $LOG_FILE" high warning
     exit 1

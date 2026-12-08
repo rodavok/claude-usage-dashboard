@@ -25,8 +25,57 @@ def load_json(path):
     return None
 
 
-def chat_records(data):
+def load_vault_info(vault_path):
+    """Read the vault's `_meta/ledger.json` and `stats.json` (never written).
+
+    Returns None, with a warning, when no vault is given or none is found, so the
+    dashboard still builds without it. Otherwise:
+      {'ledger': {uuid: entry} for claude.ai chats only (Claude Code session
+                 entries have a `harness` field and are left out),
+       'share': {uuid: this chat's share of the notes it fed},
+       'meta': the subset of stats.json the page shows}
+    """
+    if not vault_path:
+        return None
+    import vault_topics
+    vault = vault_topics.find_vault(vault_path)
+    if vault is None:
+        print(f"WARNING: no vault ledger at {vault_path}; building without vault data")
+        return None
+    with open(os.path.join(vault, '_meta', 'ledger.json'), encoding='utf-8') as f:
+        full = json.load(f)
+    ledger = {u: e for u, e in full.items() if not e.get('harness')}
+
+    # A note fed by several entries (chats or sessions) is split evenly between
+    # them, so a chat's share of a note is 1 / (number of entries that fed it).
+    feeders = {}
+    for e in full.values():
+        for n in set(e.get('notes', [])):
+            feeders[n] = feeders.get(n, 0) + 1
+    share = {u: sum(1 / feeders[n] for n in set(e.get('notes', []))) for u, e in ledger.items()}
+
+    stats = load_json(os.path.join(vault, '_meta', 'stats.json')) or {}
+    export = stats.get('export', {})
+    notes = stats.get('notes', {})
+    names = vault_topics.load_vault(vault_path)['topics']  # slug -> display name
+    meta = {
+        'kept': export.get('kept'),
+        'skipped': export.get('skipped', {}),
+        'processed': stats.get('processed', {}).get('chats', len(ledger)),
+        'notes': {
+            'total': notes.get('total'),
+            'by_type': notes.get('by_type', {}),
+            'by_status': notes.get('by_status', {}),
+            'by_topic': {names.get(t, t.replace('-', ' ').title()): n
+                         for t, n in notes.get('by_topic', {}).items()},
+        },
+    }
+    return {'ledger': ledger, 'share': share, 'meta': meta}
+
+
+def chat_records(data, vault=None):
     """Flatten conversation_data.json into dashboard records."""
+    ledger = vault['ledger'] if vault else {}
     for c in data.get('conversations', []):
         rec = {
             'src': 'chat',
@@ -52,6 +101,15 @@ def chat_records(data):
             rec['tsrc'] = c['topic_src']
         if c.get('notes'):
             rec['notes'] = c['notes']
+        if vault is not None:
+            # The ledger is the one record of what the vault has processed
+            entry = ledger.get(c.get('uuid'))
+            rec['vin'] = 1 if entry else 0
+            if entry:
+                rec['nc'] = len(entry.get('notes', []))
+                rec['ns'] = round(vault['share'].get(c['uuid'], 0), 4)
+                if entry.get('hidden'):
+                    rec['vh'] = 1
         yield rec
 
 
@@ -81,7 +139,7 @@ def code_records(data):
 
 
 def generate_dashboard(chat_path=DEFAULT_CHAT_PATH, code_path=DEFAULT_CODE_PATH,
-                       output_path=DEFAULT_OUTPUT_PATH):
+                       output_path=DEFAULT_OUTPUT_PATH, vault_path=None):
     """Generate the combined HTML dashboard from whichever data files exist."""
     chat = load_json(chat_path)
     code = load_json(code_path)
@@ -90,9 +148,10 @@ def generate_dashboard(chat_path=DEFAULT_CHAT_PATH, code_path=DEFAULT_CODE_PATH,
             f"No data found at {chat_path} or {code_path}. Run "
             "claude_conversation_dashboard.py or claude_code_analyzer.py first.")
 
+    vault = load_vault_info(vault_path) if chat is not None else None
     records = []
     if chat is not None:
-        records.extend(chat_records(chat))
+        records.extend(chat_records(chat, vault))
     if code is not None:
         records.extend(code_records(code))
 
@@ -107,6 +166,8 @@ def generate_dashboard(chat_path=DEFAULT_CHAT_PATH, code_path=DEFAULT_CODE_PATH,
         },
         'records': records,
     }
+    if vault is not None:
+        payload['meta']['vault'] = vault['meta']
 
     with open(TEMPLATE_PATH, 'r') as f:
         template = f.read()
@@ -133,6 +194,10 @@ if __name__ == '__main__':
                         help=f'Claude Code data from claude_code_analyzer.py (default: {DEFAULT_CODE_PATH})')
     parser.add_argument('--output', default=DEFAULT_OUTPUT_PATH,
                         help=f'Output HTML file (default: {DEFAULT_OUTPUT_PATH})')
+    parser.add_argument('--vault', default=os.environ.get('CLAUDE_VAULT'),
+                        help='Obsidian knowledge-network vault (or its parent folder), read only. '
+                             'Adds the Vault tab: coverage, notes and cost per note. '
+                             'Default: $CLAUDE_VAULT; skipped with a warning if missing')
     args = parser.parse_args()
 
-    generate_dashboard(args.chat, args.code, args.output)
+    generate_dashboard(args.chat, args.code, args.output, args.vault)
