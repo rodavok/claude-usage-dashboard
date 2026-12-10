@@ -76,6 +76,7 @@ button { font: inherit; color: inherit; }
   background: var(--wash); border-radius: 10px; touch-action: none; user-select: none; -webkit-user-select: none; }
 .map-svg.panning { cursor: grabbing; }
 .map-svg .edge { stroke: var(--axis); fill: none; opacity: .55; }
+.map-svg .edge.vault { stroke-dasharray: 5 4; }
 .map-svg .edge.on { stroke: var(--ink-2); opacity: .9; }
 .map-svg .spoke { cursor: pointer; }
 .map-svg .spoke:hover { stroke: var(--ink); stroke-width: 1.2; }
@@ -1215,6 +1216,20 @@ function renderMap(base) {
     }
   }
   const edges = [...em].map(([id, w]) => { const [a, b] = id.split('\n'); return { a, b, w }; });
+  // Code projects join the chat topics they share vault notes with (from the vault's ledger)
+  // Each project keeps its 4 strongest links (they arrive sorted by weight), and a link
+  // must share 2+ notes unless it is the project's only one, so the map stays readable.
+  let nVault = 0;
+  if (state.sources.chat && state.sources.code) {
+    const kept = new Map();
+    for (const l of (DATA.meta.vault && DATA.meta.vault.links) || []) {
+      const a = hubKey('code', l.p), b = hubKey('chat', l.t);
+      if (!hubsByKey.has(a) || !hubsByKey.has(b)) continue;
+      const k = kept.get(a) || 0;
+      if (k >= 4 || (k > 0 && l.w < 2)) continue;
+      kept.set(a, k + 1); edges.push({ a, b, w: l.w, vault: true }); nVault++;
+    }
+  }
   const key = [state.sources.chat, state.sources.code, state.range, state.measure].join('|');
   mapLayout(hubs, edges, key);
   const hubOf = new Map(hubs.map(h => [h.key, h]));
@@ -1228,7 +1243,7 @@ function renderMap(base) {
 
   const fkey = state.focus ? hubKey(state.focus.src, state.focus.group) : null;
   const edgeEls = edges.map(e => {
-    const ln = svg('line', { class: 'edge' + (fkey && (e.a === fkey || e.b === fkey) ? ' on' : ''),
+    const ln = svg('line', { class: 'edge' + (e.vault ? ' vault' : '') + (fkey && (e.a === fkey || e.b === fkey) ? ' on' : ''),
       'stroke-width': 1 + Math.min(5, Math.sqrt(e.w) * 0.6), 'vector-effect': 'non-scaling-stroke' });
     gEdges.appendChild(ln); return { ln, e };
   });
@@ -1350,7 +1365,8 @@ function renderMap(base) {
   const add = (color, op, text) => { const s = el('span'); const d = el('span', 'dot'); d.style.background = color; d.style.opacity = op; s.append(d, text); lg.appendChild(s); };
   if (state.sources.chat) { add('var(--chat)', 1, 'Chat topic (spoke: chat in your vault)'); if (hubs.some(h => h.spokes.some(r => r.tsrc === 'inferred'))) add('var(--chat)', 0.4, 'Chat topic inferred from your vault topics'); }
   if (state.sources.code) add('var(--code)', 1, 'Code project');
-  if (edges.length) lg.appendChild(el('span', null, 'Lines join topics that share a chat'));
+  if (edges.length > nVault) lg.appendChild(el('span', null, 'Lines join topics that share a chat'));
+  if (nVault) lg.appendChild(el('span', null, 'Dashed lines join a code project to the chat topics it shares vault notes with'));
 }
 
 // ---------- vault tab ----------

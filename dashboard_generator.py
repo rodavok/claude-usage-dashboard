@@ -58,7 +58,23 @@ def load_vault_info(vault_path):
     export = stats.get('export', {})
     notes = stats.get('notes', {})
     names = vault_topics.load_vault(vault_path)['topics']  # slug -> display name
+    # Which code projects connect to which chat topics, for the Topic map. A project
+    # and a topic are linked when a note fed by one of the project's Claude Code
+    # sessions is also tagged with that topic by some entry that fed it (a chat or a
+    # session). Weight = how many notes they share. A multi-topic entry tags every
+    # note it fed with all its topics, so this is a little generous.
+    topic_notes, project_notes = {}, {}
+    for e in full.values():
+        for n in set(e.get('notes', [])):
+            for t in e.get('topics', []):
+                topic_notes.setdefault(t, set()).add(n)
+            if e.get('harness') and e.get('project'):
+                project_notes.setdefault(e['project'], set()).add(n)
+    links = sorted(({'p': proj, 't': names.get(t, t.replace('-', ' ').title()), 'w': len(pn & tn)}
+                    for proj, pn in project_notes.items() for t, tn in topic_notes.items() if pn & tn),
+                   key=lambda l: (-l['w'], l['p'], l['t']))
     meta = {
+        'links': links,
         'kept': export.get('kept'),
         'skipped': export.get('skipped', {}),
         'processed': stats.get('processed', {}).get('chats', len(ledger)),
